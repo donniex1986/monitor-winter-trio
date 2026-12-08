@@ -1,6 +1,25 @@
 import { useEffect, useState } from "react"
 
 import { readNodesSnapshot, recordNodesSnapshot } from "./admin.ts"
+import {
+  applySampleToNode,
+  CfsmError,
+  fetchHistoryAll,
+  fetchServers,
+  fetchServerDetail,
+  fetchSiteConfig,
+  isAdminLoggedIn,
+  mapHistoryRows,
+  mapServerToNode,
+  needsTurnstile as siteNeedsTurnstile,
+  probeNamesFromConfig,
+  connectCfsmWs,
+  type CfsmHistory,
+  type CfsmServer,
+  type ProbeNames,
+  type SiteConfig,
+} from "./cfsm.ts"
+import { appendPingSample, seedPingFromServers } from "./pingStore.ts"
 import { whenStill } from "./still.ts"
 
 export type Metrics = {
@@ -25,19 +44,20 @@ export type Metrics = {
 }
 
 export type Node = {
-  id: number
+  /** CFSM 的服务器 id 是 UUID 字符串。 */
+  id: string
   name: string
   sort: number
   public: boolean
   online: boolean
-  /** ISO 3166-1 alpha-2, or empty when the hub could not locate the address. */
+  /** ISO 3166-1 alpha-2, or empty when the panel could not locate the address. */
   country: string
-  /** Set by the operator; empty is ungrouped. Absent from a hub predating groups. */
+  /** Set by the operator; empty is ungrouped. */
   group?: string
-  /** One line the operator wrote for visitors, plain text; empty for none. Absent on older hubs. */
+  /** CFSM 没有对应字段，恒为空。 */
   public_remark?: string
   last_seen: number
-  /** Seconds since `last_seen` on the hub's clock, null for a node never seen. Absent on older hubs. */
+  /** Seconds since `last_seen`, null for a node never seen. */
   last_seen_ago?: number | null
   metrics: Metrics | null
   os: string
@@ -55,25 +75,26 @@ export type Node = {
   billing_cycle: string
   expires_at: string | null
   /**
-   * Days until `expires_at` on the hub's calendar, negative once past, null
-   * without a date. Absent on older hubs.
+   * Days until `expires_at` on the panel's calendar, negative once past, null
+   * without a date.
    */
   expires_in?: number | null
   traffic_limit: number
   traffic_mode: string
   traffic_reset_day: number
-  /** Byte base the plan meters traffic in: 1000 (decimal) or 1024 (binary). Absent on hubs before 1.5.3. */
+  /** Byte base the plan meters traffic in: 1024 (binary) on CFSM. */
   traffic_base?: number
   total_rx: number
   total_tx: number
   month_rx: number
   month_tx: number
-  /** This period's usage as the plan meters it (`traffic_mode`). Absent on older hubs. */
+  /** This period's usage as the plan meters it (`traffic_mode`). */
   month_used?: number
   month_start: string
-  day_rx: number
-  day_tx: number
-  /** Panel only. */
+  /** CFSM 不提供当日流量：缺失，界面显示"—"。 */
+  day_rx?: number
+  day_tx?: number
+  /** Panel only. CFSM 的面板接口不返回这些。 */
   hostname?: string
   ip?: string
   remark?: string
@@ -84,69 +105,48 @@ export function groupsOf(nodes: Pick<Node, "group">[]): string[] {
   return [...new Set(nodes.map((n) => n.group ?? "").filter(Boolean))]
 }
 
-export class ApiError extends Error {
-  status: number
-  constructor(status: number, message: string) {
-    super(message)
-    this.status = status
-  }
-}
+export { CfsmError as ApiError }
 
 /**
- * Every error the hub answers is one line of plain text written for the reader.
- * Anything else came from something in front of it -- a proxy's error page, a
- * CDN's challenge, an empty 502 -- and is described by its status instead.
+ * A history response and what it was asked for, in the theme's own shape.
+ * CFSM 的 /api/history/all 不给 cpu_max / net_rx_max / minutes / step，
+ * 对应功能（峰值带、在线率条）因此为空。
  */
-async function failure(res: Response): Promise<ApiError> {
-  const text = res.headers.get("content-type")?.startsWith("text/plain") ? (await res.text()).trim() : ""
-  return new ApiError(
-    res.status,
-    text || (res.status >= 500 ? `服务暂时无法访问（HTTP ${res.status}），稍后再试` : `请求被拦截（HTTP ${res.status}），稍后再试`),
-  )
+export type HistoryPoint = {
+  ts: number
+  cpu: number
+  mem_used: number
+  disk_used: number
+  net_rx: number
+  net_tx: number
+  cpu_max?: number
+  net_rx_max?: number
+  net_tx_max?: number
+  minutes?: number
+  swap_used?: number
+  tcp?: number
+  udp?: number
+  procs?: number
 }
-
-/**
- * How long one attempt may go unanswered. A connection that died without
- * closing, as when a NAT on a phone's path forgets it, holds a request sent over
- * it until TCP gives up: still pending after 300 s in Chrome over HTTP/1.1,
- * which nginx serves unless configured for HTTP/2. Over HTTP/2 Chrome replaces
- * the dead connection after 10 s itself, but only for a request sent once the
- * connection has been idle 10 s; one sent sooner hangs as over HTTP/1.1.
- * Healthy, the slowest request here, a node's history, answers within 3 s on 4G.
- */
-const TIMEOUT = 20_000
-
-/**
- * Further attempts after a timeout. The aborted connection is closed, but the
- * next attempt takes the next idle one, which may be dead as well: Chrome keeps
- * up to six per host, and with four dead the fifth attempt was the first to
- * succeed. Every request here is a GET, so repeating one is safe.
- */
-const RETRIES = 6
-
-export async function api<T>(path: string): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const res = await fetch(`/api${path}`, { signal: AbortSignal.timeout(TIMEOUT) })
-      if (!res.ok) throw await failure(res)
-      if (res.status === 204) return undefined as T
-      // A 200 carrying HTML is a proxy's page, not the hub's JSON.
-      return await res.json().catch((e) => {
-        throw e instanceof SyntaxError ? new ApiError(res.status, "收到的不是状态数据，稍后再试") : e
-      })
-    } catch (e) {
-      if (e instanceof ApiError) throw e
-      // Anything else failed on the network, the body's read included, where
-      // the timeout also applies. Chrome names a timeout before the response
-      // TimeoutError and one during the body's read AbortError; nothing else
-      // here aborts a request.
-      const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")
-      if (!timedOut || attempt === RETRIES) {
-        throw new ApiError(0, "网络连接失败，稍后再试")
-      }
-    }
-  }
+// `latency` is the bucket's median round trip, null when every probe in it timed
+// out. `band` is the range its answers spanned, absent when they spanned nothing.
+// `loss` is the percentage that timed out, absent when none did.
+export type HistoryPingPoint = {
+  task_id: number
+  ts: number
+  latency: number | null
+  band?: [number, number]
+  loss?: number
 }
+/** Probe names by id, sent alongside the samples they label. */
+export type HistoryProbes = Record<string, string>
+/**
+ * Proportion of the whole window each probe lost, by id, absent for probes that
+ * lost nothing. CFSM 的窗口丢包是各行 loss 的均值（近似值）。
+ */
+export type HistoryLoss = Record<string, number>
+/** `step` is the seconds one point covers. CFSM 不提供，恒缺失。 */
+export type History = { metrics: HistoryPoint[]; ping: HistoryPingPoint[]; probes: HistoryProbes; loss?: HistoryLoss; step?: number }
 
 /**
  * Throughput, one entry per push, of every node that was reporting in it. Kept
@@ -161,7 +161,7 @@ export async function api<T>(path: string): Promise<T> {
  * live pushes every two seconds.
  */
 export const SPEED_WINDOW = 10 * 60_000
-type Speeds = Map<number, { rx: number; tx: number }>
+type Speeds = Map<string, { rx: number; tx: number }>
 export const speedHistory: { at: number; speeds: Speeds }[] = []
 
 function trimSpeeds(now: number) {
@@ -178,7 +178,7 @@ export function sample(nodes: Node[], at = Date.now()) {
 }
 
 /** The throughput line of the nodes `ids`: their sum in each entry kept, with its time. */
-export function throughput(ids: Iterable<number>): { at: number; rx: number; tx: number }[] {
+export function throughput(ids: Iterable<string>): { at: number; rx: number; tx: number }[] {
   const wanted = [...ids]
   return speedHistory.map(({ at, speeds }) => {
     const total = { at, rx: 0, tx: 0 }
@@ -193,12 +193,16 @@ export function throughput(ids: Iterable<number>): { at: number; rx: number; tx:
   })
 }
 
+// ---- CFSM 原始服务器缓存：history() 映射自定义探测配置时用 ----
+
+const rawServers = new Map<string, CfsmServer>()
+let probeNames: ProbeNames = probeNamesFromConfig({})
+
 /**
- * A history query (`/nodes/{id}/metrics`), queued. The hub answers a fifth
- * concurrent one with 503 rather than queueing it, and this page asks for
- * several at once -- the throughput fill, the cards' latency, a node page --
- * so they wait here instead, two at a time, and a 503 is tried again shortly,
- * three times at most.
+ * A history query (`/api/history/all?id=&hours=`), queued two at a time, a
+ * 503 tried again shortly, three times at most. The detail page asks once per
+ * tab and range; the cards never ask (它们的延迟来自 /api/servers 的窗口
+ * 加 WS 累积，见 pingStore.ts），所以 D1 配额只花在详情页上。
  */
 const HISTORY_AT_ONCE = 2
 const historyQueue: (() => void)[] = []
@@ -209,13 +213,27 @@ function historyPump() {
     historyQueue.shift()!()
   }
 }
-export function history<T>(path: string, priority = false, attempt = 0): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
+
+export function history(tab: "resources" | "latency", id: string, hours: number, priority = false, attempt = 0): Promise<History> {
+  return new Promise<History>((resolve, reject) => {
     const run = () => {
-      api<T>(path)
-        .then(resolve, (e: unknown) => {
-          if (e instanceof ApiError && e.status === 503 && attempt < 3) {
-            setTimeout(() => history<T>(path, priority, attempt + 1).then(resolve, reject), 1500 * (attempt + 1))
+      const raw = rawServers.get(id)
+      const load = raw
+        ? fetchHistoryAll(id, hours).then((rows) => mapHistoryRows(rows, raw, probeNames))
+        : fetchServerDetail(id).then((server) => {
+            rawServers.set(id, server)
+            return fetchHistoryAll(id, hours).then((rows) => mapHistoryRows(rows, server, probeNames))
+          })
+      load
+        .then((mapped) => {
+          // 详情页只画一半：资源 tab 不要 ping，延迟 tab 不要 metrics。
+          const out: CfsmHistory = tab === "latency"
+            ? { metrics: [], ping: mapped.ping, probes: mapped.probes, loss: mapped.loss }
+            : { metrics: mapped.metrics, ping: [], probes: {}, loss: undefined }
+          resolve(out as History)
+        }, (e: unknown) => {
+          if (e instanceof CfsmError && e.status === 503 && attempt < 3) {
+            setTimeout(() => history(tab, id, hours, priority, attempt + 1).then(resolve, reject), 1500 * (attempt + 1))
           } else reject(e)
         })
         .finally(() => {
@@ -223,14 +241,13 @@ export function history<T>(path: string, priority = false, attempt = 0): Promise
           historyPump()
         })
     }
-    // Foreground detail-page queries cut ahead of background backfill / card ping queues.
+    // Foreground detail-page queries cut ahead of background backfill.
     if (priority) historyQueue.unshift(run)
     else historyQueue.push(run)
     historyPump()
   })
 }
 
-// Past this many reporting nodes the fill is skipped: one request each, and a
 /** A malformed report must not remove every other node from the page. */
 export function safeNodes(nodes: Node[]): Node[] {
   const number = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0
@@ -263,7 +280,7 @@ function same(a: unknown, b: unknown, depth = 2): boolean {
  * card could tell by identity that its node is as it was, and every card on
  * the page would draw again every two seconds -- an offline one included.
  */
-export function reuseNodes(previous: Map<number, Node>, next: Node[]): Node[] {
+export function reuseNodes(previous: Map<string, Node>, next: Node[]): Node[] {
   return next.map((node) => {
     const old = previous.get(node.id)
     return old && same(old, node) ? old : node
@@ -271,20 +288,9 @@ export function reuseNodes(previous: Map<number, Node>, next: Node[]): Node[] {
 }
 
 /**
- * Asks the hub to gzip each pushed frame, sent then as a binary message: a
- * hundred reporting nodes are about 110 KB of JSON every two seconds, 15 KB
- * compressed. Only where the browser can decompress it; a hub that predates the
- * parameter ignores it and sends text, which [frameText] passes through.
- */
-const GZIP = typeof DecompressionStream === "function" ? "?gzip" : ""
-
-/** A pushed frame as text: a gzipped one arrives as binary. */
-const frameText = (data: string | Blob) =>
-  typeof data === "string" ? data : new Response(data.stream().pipeThrough(new DecompressionStream("gzip"))).text()
-
-/**
- * Live node list. Uses the WebSocket the hub pushes every two seconds, falling
- * back to polling if it cannot be established.
+ * Live node list from CFSM: /api/config 引导（公开/Turnstile/私有四种组合），
+ * /api/servers 取快照，/api/ws + batchUpdate 实时推送，5 秒轮询兜底。
+ * 三网延迟的种子窗口（最近 2 小时）随快照一起进 pingStore，WS 样本再往里累积。
  */
 export function useNodes() {
   const [nodes, setNodes] = useState<Node[] | null>(() => {
@@ -295,19 +301,21 @@ export function useNodes() {
     return safe
   })
   const [error, setError] = useState<string | null>(null)
-  // Set when the hub answers 401: the status page has been closed to anonymous
-  // callers since this tab loaded. The hub also ends the stream, so this surfaces
-  // on the fallback fetch the reconnect starts; a close allows a client to
-  // re-query its state but cannot compel it.
+  // Set when the panel is closed to anonymous callers: send the visitor to /admin to sign in.
   const [closed, setClosed] = useState(false)
+  // Set when Turnstile has to be passed before any data can be read.
+  const [needsTurnstile, setNeedsTurnstile] = useState(false)
+  const [site, setSite] = useState<SiteConfig | null>(null)
+  const [bootId, setBootId] = useState(0)
+  const reboot = () => setBootId((n) => n + 1)
 
   useEffect(() => {
-    let socket: WebSocket | null = null
+    let ws: { close: () => void } | null = null
     let poll: ReturnType<typeof setInterval> | null = null
     let retry: ReturnType<typeof setTimeout> | null = null
     let silent: ReturnType<typeof setTimeout> | null = null
 
-    let previous = new Map<number, Node>()
+    let previous = new Map<string, Node>()
     const receive = (list: Node[]) => {
       const safe = reuseNodes(previous, safeNodes(list))
       previous = new Map(safe.map((n) => [n.id, n]))
@@ -320,105 +328,118 @@ export function useNodes() {
       })
     }
 
-    // The snapshot a reload or the panel mounts from. Serialising it is some
-    // 30 KB of JSON into sessionStorage, which on every push cost more than the
-    // push itself; only the last one before the page goes is ever read. So the
-    // first is kept at once, for a handoff to the panel straight after load, and
-    // the rest wait for the page to be hidden, left or unmounted -- the panel's
-    // handoff unmounts this page before it asks for the list.
     let saved = false
-    let unsaved: { nodes: Node[]; admin?: boolean } | null = null
-    const record = (nodes: Node[], admin?: boolean) => {
+    let unsaved: { nodes: Node[] } | null = null
+    const record = (nodes: Node[]) => {
       if (saved) {
-        unsaved = { nodes, admin }
+        unsaved = { nodes }
         return
       }
       saved = true
-      recordNodesSnapshot(nodes, admin)
+      recordNodesSnapshot(nodes)
     }
     const save = () => {
-      if (unsaved) recordNodesSnapshot(unsaved.nodes, unsaved.admin)
+      if (unsaved) recordNodesSnapshot(unsaved.nodes)
       unsaved = null
     }
 
     // Bumped by `pause`: a request started before the page was hidden may fail
     // or land after a fresh one, and neither result describes the page now.
     let epoch = 0
+    let names: ProbeNames = probeNames
+    let timeoutMinutes = 0
+
     const fetchOnce = () => {
       const started = epoch
-      return api<{ nodes: Node[]; admin?: boolean }>("/nodes")
+      return fetchServers()
         .then((d) => {
           if (started !== epoch) return
-          record(d.nodes, d.admin)
-          receive(d.nodes)
+          for (const s of d.servers) rawServers.set(s.id, s)
+          seedPingFromServers(d.servers, names)
+          const list = d.servers.map((s) => mapServerToNode(s))
+          record(list)
+          receive(list)
         })
         .catch((e: Error) => {
           if (started !== epoch) return
-          // A request lost on a dead pooled connection says nothing of an open
-          // stream, whose own watchdog reports it going quiet.
-          if (e instanceof ApiError && e.status === 0 && socket?.readyState === WebSocket.OPEN) return
+          if (e instanceof CfsmError && e.status === 0 && ws) return
           setError(e.message)
-          if (e instanceof ApiError && e.status === 401) setClosed(true)
+          if (e instanceof CfsmError && e.status === 401) setClosed(true)
+          if (e instanceof CfsmError && e.status === 403) setNeedsTurnstile(true)
         })
     }
 
-    const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws${GZIP}`
-    // A hub restart closes every stream. Without reconnecting, a page that
-    // outlives a deploy would remain on the fallback poll for the rest of its
-    // life, refreshing every 5 seconds rather than 2 with no indication.
     const connect = () => {
-      let opened: WebSocket
-      try {
-        opened = new WebSocket(url)
-      } catch {
-        poll ??= setInterval(fetchOnce, 5000)
+      ws = connectCfsmWs({
+        scope: "all",
+        ids: [],
+        timeoutMinutes,
+        onBatch: (updates) => {
+          if (silent) clearTimeout(silent)
+          silent = setTimeout(() => {
+            setError("实时数据中断，正在重新连接")
+          }, 10_000)
+          setNodes((current) => {
+            if (!current) return current
+            const byId = new Map(current.map((n) => [n.id, n]))
+            let changed = false
+            for (const u of updates) {
+              const prev = byId.get(u.serverId)
+              if (!prev) continue
+              const next = applySampleToNode(prev, u.data)
+              byId.set(u.serverId, next)
+              appendPingSample(u.serverId, u.data, u.ts, names)
+              changed = true
+            }
+            if (!changed) return current
+            const list = current.map((n) => byId.get(n.id) ?? n)
+            const safe = reuseNodes(previous, safeNodes(list))
+            previous = new Map(safe.map((n) => [n.id, n]))
+            sample(safe, Date.now())
+            return safe
+          })
+          if (poll) {
+            clearInterval(poll)
+            poll = null
+          }
+        },
+        onStatus: (connected, note) => {
+          if (!connected && note === "disconnected") {
+            poll ??= setInterval(fetchOnce, 5000)
+          }
+        },
+      })
+    }
+
+    const boot = async () => {
+      const started = epoch
+      let config: SiteConfig | null = null
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          config = await fetchSiteConfig()
+          break
+        } catch (e) {
+          if (e instanceof CfsmError) throw e
+          if (attempt === 2) throw new CfsmError(0, "网络连接失败，稍后再试")
+          await new Promise((r) => setTimeout(r, 1000))
+        }
+      }
+      if (started !== epoch || !config) return
+      setSite(config)
+      names = probeNamesFromConfig(config)
+      probeNames = names
+      timeoutMinutes = config.frontend_ws_timeout_minutes || 0
+      if (!config.is_public && !config.authorization) {
+        setClosed(true)
         return
       }
-      socket = opened
-      // Re-armed by every frame read. Five of the hub's two-second pushes without one
-      // mean the connection died without closing, as when a NAT on the path
-      // forgets it or the hub's machine drops off the network; the browser sends
-      // nothing on it and would notice only when TCP keepalive gives up, 450 s
-      // later in Chrome. The stream is replaced rather
-      // than closed and awaited: on a dead connection the close event arrives
-      // only after the 60 s closing handshake times out. The notice stays until
-      // data arrives, since with no network the fetch started alongside may hang
-      // rather than fail.
-      const watch = () => {
-        if (silent) clearTimeout(silent)
-        silent = setTimeout(() => {
-          setError("实时数据中断，正在重新连接")
-          resume()
-        }, 10_000)
+      if (siteNeedsTurnstile(config)) {
+        setNeedsTurnstile(true)
+        return
       }
-      watch()
-      // In arrival order: a gzipped frame decodes asynchronously, and one that
-      // finishes after this stream closed or was replaced describes nothing
-      // current. Only a frame that reads re-arms the watchdog, so a stream whose
-      // frames cannot be read counts as silent and is replaced.
-      let decoded = Promise.resolve()
-      opened.onmessage = (event) => {
-        decoded = decoded
-          .then(async () => {
-            const frame = JSON.parse(await frameText(event.data)) as { nodes: Node[]; admin?: boolean }
-            if (opened.readyState !== WebSocket.OPEN) return
-            watch()
-            record(frame.nodes, frame.admin)
-            receive(frame.nodes)
-            // The stream has returned; the poll was only covering for it.
-            if (poll) {
-              clearInterval(poll)
-              poll = null
-            }
-          })
-          .catch((e) => console.warn("live frame dropped:", e))
-      }
-      opened.onerror = () => opened.close()
-      opened.onclose = () => {
-        if (silent) clearTimeout(silent)
-        poll ??= setInterval(fetchOnce, 5000)
-        retry = setTimeout(connect, 5000)
-      }
+      setNeedsTurnstile(false)
+      await fetchOnce()
+      connect()
     }
 
     // A phone suspends a page it sends to the background and drops its
@@ -430,10 +451,9 @@ export function useNodes() {
     const pause = () => {
       save()
       epoch++
-      if (socket) {
-        socket.onclose = null
-        socket.close()
-        socket = null
+      if (ws) {
+        ws.close()
+        ws = null
       }
       if (poll) clearInterval(poll)
       if (retry) clearTimeout(retry)
@@ -442,8 +462,11 @@ export function useNodes() {
     }
     const resume = () => {
       pause()
-      fetchOnce()
-      connect()
+      void boot().catch((e: Error) => {
+        setError(e.message)
+        if (e instanceof CfsmError && e.status === 401) setClosed(true)
+        if (e instanceof CfsmError && e.status === 403) setNeedsTurnstile(true)
+      })
     }
     const visibility = () => (document.hidden ? pause() : resume())
     document.addEventListener("visibilitychange", visibility)
@@ -456,7 +479,9 @@ export function useNodes() {
       removeEventListener("pagehide", save)
       pause()
     }
-  }, [])
+    // Re-run when the Turnstile gate passes (reboot) or the tab returns.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bootId])
 
-  return { nodes, error, closed }
+  return { nodes, error, closed, needsTurnstile, site, reboot, isAdmin: isAdminLoggedIn() }
 }

@@ -153,11 +153,26 @@ function Overview({ nodes, scope, region, onRegion, showRegions, cost, rates, pr
   cost: boolean
   rates: Rates
   primary: "CNY" | "USD"
-  onOpen?: (id: number) => void
+  onOpen?: (id: string) => void
 }) {
   const online = nodes.filter((n) => n.online)
   const offline = nodes.filter((n) => !n.online && deployed(n))
   const add = (pick: (n: Node) => number) => nodes.reduce((total, n) => total + pick(n), 0)
+  // CFSM 不提供当日流量：缺失时显示"—"，不编数字。
+  const dayTotal = (pick: (n: Node) => number | undefined): number | null => {
+    let total = 0
+    let any = false
+    for (const n of nodes) {
+      const v = pick(n)
+      if (v !== undefined) {
+        any = true
+        total += v
+      }
+    }
+    return any ? total : null
+  }
+  const dayRx = dayTotal((n) => n.day_rx)
+  const dayTx = dayTotal((n) => n.day_tx)
   const history = throughput(nodes.map((n) => n.id))
   const now = history.at(-1) ?? { rx: 0, tx: 0 }
   const busiest = online.reduce<Node | null>(
@@ -251,8 +266,8 @@ function Overview({ nodes, scope, region, onRegion, showRegions, cost, rates, pr
 
       <dl className="mt-5 grid grid-cols-2 gap-x-4 gap-y-4 sm:mt-6 sm:flex sm:flex-wrap sm:gap-y-6 lg:max-xl:grid lg:max-xl:grid-cols-2 lg:max-xl:gap-x-8 [&>*]:lg:max-xl:col-span-1 [&>*]:lg:max-xl:border-l-0 [&>*]:lg:max-xl:pl-0">
         <Stat wide label="今日流量" foot={`累计 ↓${bytes(add((n) => n.total_rx))} ↑${bytes(add((n) => n.total_tx))}`}>
-          <span className="tnum whitespace-nowrap">↓ {bytes(add((n) => n.day_rx))}</span>
-          <span className="tnum ml-3 whitespace-nowrap text-muted-foreground">↑ {bytes(add((n) => n.day_tx))}</span>
+          <span className="tnum whitespace-nowrap">↓ {dayRx === null ? "—" : bytes(dayRx)}</span>
+          <span className="tnum ml-3 whitespace-nowrap text-muted-foreground">↑ {dayTx === null ? "—" : bytes(dayTx)}</span>
         </Stat>
         {cost && (
           <Stat label="月均支出" foot={spend.count ? spent.second : "还没有填写价格"}>
@@ -318,7 +333,7 @@ export function Hero({ nodes, scope, region, onRegion, onOpen, summary, regions,
   scope: Node[]
   region: string | null
   onRegion: (code: string | null) => void
-  onOpen?: (id: number) => void
+  onOpen?: (id: string) => void
   summary: boolean
   regions: boolean
   heroStyle: HeroStyle

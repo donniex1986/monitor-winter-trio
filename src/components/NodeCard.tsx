@@ -540,7 +540,7 @@ export function NodeHead({ node, onBack }: { node: Node; onBack: () => void }) {
                 </span>
               </div>
               <div className="tnum mt-1 truncate text-xs text-muted-foreground">
-                今日 ↓{bytes(node.day_rx, undefined, trafficBase(node))} ↑{bytes(node.day_tx, undefined, trafficBase(node))}
+                今日 ↓{node.day_rx === undefined ? "—" : bytes(node.day_rx, undefined, trafficBase(node))} ↑{node.day_tx === undefined ? "—" : bytes(node.day_tx, undefined, trafficBase(node))}
               </div>
             </div>
           </div>

@@ -1,6 +1,6 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 
-import { history } from "@/lib/api"
+import { getPingData, pingStoreVersion, subscribePingStore, type PingData } from "@/lib/pingStore"
 import { blockTier, MID_MS, SLOW_MS } from "@/lib/latency"
 import { cn } from "@/lib/utils"
 
@@ -10,119 +10,68 @@ import { cn } from "@/lib/utils"
  * whatever the operator picked) in which a darker block is a slower stretch,
  * and the window's loss. Asked for in issue #2: "which hours were slowest".
  *
- * One history query per node and window, `series=ping`, queued with every
- * other (`history` in api.ts), asked only once the card is on screen, kept a
- * minute, and shared by the card and the page.
+ * CFSM 只给最近 2 小时的窗口（/api/servers 的 ping/loss 数组，后台开启三网
+ * 详情时才有），所以这里不再每个节点轮询一次历史接口：数据来自 pingStore，
+ * 种子是快照里的 2 小时窗口，实时样本由 WebSocket 累积。ping_hours 选 6/24
+ * 小时时，条上只有种子 2 小时加页面打开后累积的部分，不会编造，见 PORTING.md。
  */
 
-type PingPoint = { task_id: number; ts: number; latency: number | null; loss?: number }
-type PingData = { ping?: PingPoint[]; probes?: Record<string, string>; loss?: Record<string, number> }
+export type { PingData }
+export type PingPoint = NonNullable<PingData["ping"]>[number]
 
 export type PingSettings = { show: boolean; probes: string; hours: number }
 export const PingConfig = createContext<PingSettings>({ show: false, probes: "", hours: 1 })
 
 /** How many blocks the strip is drawn in. */
 const SLOTS = 30
-/** How long an answer is kept before the card asks again. */
-const FRESH = 60_000
 
 type Entry = { data: PingData | null; at: number; failed: boolean }
-const cache = new Map<string, Entry>()
-const listeners = new Map<string, Set<() => void>>()
-const anyListeners = new Set<() => void>()
-const inflight = new Set<string>()
-let cacheVersion = 0
-const EMPTY_RANKS: ReadonlyMap<number, number | null> = new Map()
-
-function load(id: number, hours: number) {
-  const key = `${id}:${hours}`
-  const have = cache.get(key)
-  if (inflight.has(key) || (have && Date.now() - have.at < FRESH)) return
-  inflight.add(key)
-  const done = (entry: Entry) => {
-    inflight.delete(key)
-    cache.set(key, entry)
-    cacheVersion++
-    listeners.get(key)?.forEach((fn) => fn())
-    anyListeners.forEach((fn) => fn())
-  }
-  history<PingData>(`/nodes/${id}/metrics?series=ping&hours=${hours}&points=${SLOTS * 2}`)
-    .then((data) => done({ data, at: Date.now(), failed: false }))
-    // A failure is kept a quarter as long, and what came before stays shown.
-    .catch(() => done({ data: have?.data ?? null, at: Date.now() - (FRESH * 3) / 4, failed: true }))
-}
+const EMPTY_RANKS: ReadonlyMap<string, number | null> = new Map()
 
 /**
- * The latency history of node `id`, asked for while `active` and refreshed each
- * minute. Pauses while the tab is hidden and catches up immediately on return.
+ * The latency history of node `id` from the shared ping store, refreshed as
+ * live samples arrive. Pauses while the tab is hidden (the store itself stops
+ * receiving then, as the socket is closed).
  */
-export function useNodePing(id: number, hours: number, active: boolean): Entry | undefined {
-  const key = `${id}:${hours}`
-  const entry = useSyncExternalStore(
+export function useNodePing(id: string, hours: number, active: boolean): Entry | undefined {
+  const version = useSyncExternalStore(
     (notify) => {
-      let set = listeners.get(key)
-      if (!set) listeners.set(key, (set = new Set()))
-      set.add(notify)
-      return () => set.delete(notify)
+      if (!active) return () => {}
+      return subscribePingStore(notify)
     },
-    () => cache.get(key),
+    () => (active ? pingStoreVersion() : 0),
   )
-  useEffect(() => {
-    if (!active) return
-    const refresh = () => {
-      if (!document.hidden) load(id, hours)
-    }
-    refresh()
-    const timer = setInterval(refresh, FRESH / 2)
-    document.addEventListener("visibilitychange", refresh)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", refresh)
-    }
-  }, [id, hours, active])
-  return entry
+  return useMemo(() => {
+    if (!active) return undefined
+    void version
+    const data = getPingData(id, hours)
+    return { data, at: Date.now(), failed: false }
+  }, [active, id, hours, version])
 }
 
 /**
  * Mean latest round trip (ms) per node for latency sorting, or Infinity when
- * every chosen probe timed out. Idle (zero subscriptions / fetches) unless `active`.
+ * every chosen probe timed out. Idle unless `active`.
  */
-export function usePingRanks(ids: number[], active: boolean, settings: PingSettings): ReadonlyMap<number, number | null> {
+export function usePingRanks(ids: string[], active: boolean, settings: PingSettings): ReadonlyMap<string, number | null> {
   const { show, probes, hours } = settings
   const enabled = active && show
   const version = useSyncExternalStore(
     (notify) => {
       if (!enabled) return () => {}
-      anyListeners.add(notify)
-      return () => anyListeners.delete(notify)
+      return subscribePingStore(notify)
     },
-    () => (enabled ? cacheVersion : 0),
+    () => (enabled ? pingStoreVersion() : 0),
   )
   const idsKey = enabled ? ids.join(",") : ""
-  useEffect(() => {
-    if (!enabled || !idsKey) return
-    const loadAll = () => {
-      if (document.hidden) return
-      for (const raw of idsKey.split(",")) load(Number(raw), hours)
-    }
-    loadAll()
-    const timer = setInterval(loadAll, FRESH / 2)
-    document.addEventListener("visibilitychange", loadAll)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", loadAll)
-    }
-  }, [enabled, idsKey, hours])
-
   return useMemo(() => {
     if (!enabled || !idsKey) return EMPTY_RANKS
-    // `version` forces recalculation whenever any cached probe entry settles.
+    // `version` forces recalculation whenever the store changes.
     void version
-    const map = new Map<number, number | null>()
-    for (const raw of idsKey.split(",")) {
-      const id = Number(raw)
-      const entry = cache.get(`${id}:${hours}`)
-      const lines = probeLines(entry?.data, probes, hours)
+    const map = new Map<string, number | null>()
+    for (const id of idsKey.split(",")) {
+      const entry = getPingData(id, hours)
+      const lines = probeLines(entry, probes, hours)
       if (!lines.length) continue
       const answered = lines.map((l) => l.latest).filter((v): v is number => typeof v === "number")
       const timeouts = lines.filter((l) => l.latest === null).length
@@ -148,48 +97,27 @@ export type CarrierSummary = {
 
 /**
  * Aggregates fleet-wide median latency per carrier probe (e.g. 电信 / 联通 / 移动)
- * from the shared ping cache, lightly warming up the first batch of online nodes
- * when active so the PineStatus hero strip shows live three-carrier weather
- * without flooding the hub.
+ * from the shared ping store.
  */
-export function useFleetPingSummary(ids: number[], active: boolean): CarrierSummary[] {
+export function useFleetPingSummary(ids: string[], active: boolean): CarrierSummary[] {
   const { show, probes, hours } = useContext(PingConfig)
   const enabled = active && show
   const version = useSyncExternalStore(
     (notify) => {
       if (!enabled) return () => {}
-      anyListeners.add(notify)
-      return () => anyListeners.delete(notify)
+      return subscribePingStore(notify)
     },
-    () => (enabled ? cacheVersion : 0),
+    () => (enabled ? pingStoreVersion() : 0),
   )
   const idsKey = enabled ? ids.join(",") : ""
-  // Warm at most the first 12 online nodes if cards below haven't populated them yet.
-  const warmKey = enabled ? ids.slice(0, 12).join(",") : ""
-  useEffect(() => {
-    if (!enabled || !warmKey) return
-    const warm = () => {
-      if (document.hidden) return
-      for (const raw of warmKey.split(",")) load(Number(raw), hours)
-    }
-    warm()
-    const timer = setInterval(warm, FRESH / 2)
-    document.addEventListener("visibilitychange", warm)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", warm)
-    }
-  }, [enabled, warmKey, hours])
-
   return useMemo(() => {
     if (!enabled || !idsKey) return []
     void version
     const order: string[] = []
     const buckets = new Map<string, { values: number[]; timeouts: number }>()
-    for (const raw of idsKey.split(",")) {
-      const id = Number(raw)
-      const entry = cache.get(`${id}:${hours}`)
-      const lines = probeLines(entry?.data, probes, hours)
+    for (const id of idsKey.split(",")) {
+      const entry = getPingData(id, hours)
+      const lines = probeLines(entry, probes, hours)
       for (const l of lines) {
         let bucket = buckets.get(l.name)
         if (!bucket) {
@@ -346,14 +274,14 @@ function ProbeRow({ line, hours }: { line: ProbeLine; hours: number }) {
   )
 }
 
-export type OpenNode = (id: number, tab?: "resources" | "latency") => void
+export type OpenNode = (id: string, tab?: "resources" | "latency") => void
 
 /**
- * The card's latency block: asks once the card nears the screen, draws
- * nothing for a node without probes, and keeps its height while it loads so
- * the card does not grow under the reader. Clicking opens the latency tab.
+ * The card's latency block: draws from the shared ping store, nothing for a
+ * node without probes, and keeps its height while it loads so the card does
+ * not grow under the reader. Clicking opens the latency tab.
  */
-export const CardPing = memo(function CardPing({ id, onOpen }: { id: number; onOpen?: OpenNode }) {
+export const CardPing = memo(function CardPing({ id, onOpen }: { id: string; onOpen?: OpenNode }) {
   const { show, probes, hours } = useContext(PingConfig)
   const box = useRef<HTMLDivElement>(null)
   const [near, setNear] = useState(false)
@@ -406,7 +334,7 @@ export const CardPing = memo(function CardPing({ id, onOpen }: { id: number; onO
  * A table row's latency cell: the chosen probes' latest round trips on one
  * line, their names beneath. Asks once the row nears the screen.
  */
-export const PingCell = memo(function PingCell({ id, onOpen }: { id: number; onOpen?: OpenNode }) {
+export const PingCell = memo(function PingCell({ id, onOpen }: { id: string; onOpen?: OpenNode }) {
   const { show, probes, hours } = useContext(PingConfig)
   const box = useRef<HTMLDivElement>(null)
   const [near, setNear] = useState(false)

@@ -9,13 +9,15 @@ import { Hero, preloadInkMap, preloadPineStatus } from "@/components/Hero"
 import { NodeHead } from "@/components/NodeCard"
 import { NodeList } from "@/components/NodeList"
 import { SceneStage } from "@/components/SceneStage"
+import { ThemeSettings } from "@/components/ThemeSettings"
 import { TipLayer } from "@/components/Tip"
+import { TurnstileGate } from "@/components/TurnstileGate"
 import { Card } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
-import { openAdmin, preloadAdmin, readMeSnapshot, recordMeSnapshot } from "@/lib/admin"
-import { api, useNodes } from "@/lib/api"
+import { recordSiteSnapshot } from "@/lib/admin"
+import { useNodes } from "@/lib/api"
 import { preloadBamboo, syncScene } from "@/lib/bamboo"
-import { cachedConfig, DEFAULTS, loadConfig, type Config } from "@/lib/config"
+import { cachedConfig, configFromSite, DEFAULTS, type Config } from "@/lib/config"
 import { isSortKey, narrow, NO_FILTERS, type Filters } from "@/lib/filter"
 import { applyPalette, transitionPalette } from "@/lib/palette"
 import { useRates } from "@/lib/rates"
@@ -27,13 +29,9 @@ const DEFAULT_ICON =
   'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="%238a8a8a"><rect x="2" y="9" width="3" height="5" rx="1"/><rect x="6.5" y="5" width="3" height="9" rx="1"/><rect x="11" y="2" width="3" height="12" rx="1"/></g></svg>'
 
 const ICON_LINK = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
-const INITIAL_ICON = ICON_LINK?.getAttribute("href") ?? "/favicon.svg"
-// The hub stamps href="/favicon.svg" with the first 8 hex digits of the served
-// file's SHA-256 (`?v=ef49979d` for our public/favicon.svg). Any other digest
-// means the operator uploaded a site icon in the panel, which stays as is.
-const HAS_SITE_ICON =
-  INITIAL_ICON !== "/favicon.svg" &&
-  !INITIAL_ICON.startsWith("/favicon.svg?v=ef49979d")
+// 主题自带的图标在 /assets/ 下（CFSM 第三方主题只反代 index.html 与 assets/）。
+const INITIAL_ICON = ICON_LINK?.getAttribute("href") ?? "/assets/favicon.svg"
+const HAS_SITE_ICON = INITIAL_ICON !== "/assets/favicon.svg"
 
 function syncFavicon(href: string) {
   if (!HAS_SITE_ICON && ICON_LINK && ICON_LINK.getAttribute("href") !== href) ICON_LINK.href = href
@@ -42,10 +40,6 @@ function syncFavicon(href: string) {
 function syncTitle(nodeName: string | undefined, siteName: string | undefined) {
   document.title = [nodeName, siteName || "Monitor"].filter(Boolean).join(" · ")
 }
-
-// `history_days` is absent from hubs predating the hourly tier, which kept a
-// week for anonymous callers.
-type Me = { authed: boolean; github: boolean; site_name: string; public_page: boolean; history_days?: number; site?: string }
 
 // Split out because the list page draws no chart: the node page and its charts
 // are fetched immediately after the list paints.
@@ -82,9 +76,8 @@ function store(key: string, value: string) {
   }
 }
 
-// `/node/{id}` is a real page: it survives a reload, can be linked to, and back
-// leaves the detail view rather than the site. The hub serves index.html for any
-// unknown path, so no server-side route is required.
+// `/#/server/:id` 是哈希路由：CFSM 的主题只接管 /#/ 与 /#/server/:id，
+// 后台在 /admin#/admin。哈希路由刷新不丢页、可分享，后退离开详情页。
 type DetailTab = "resources" | "latency"
 
 /**
@@ -111,10 +104,12 @@ function revealChartsSoon() {
 }
 
 function useNodeRoute() {
-  const read = (navigated = false): { id: number | null; tab: DetailTab; navigated: boolean } => {
-    const match = location.pathname.match(/^\/node\/(\d+)/)
-    const id = match ? Number(match[1]) : null
-    const tab: DetailTab = id !== null && new URLSearchParams(location.search).get("tab") === "latency" ? "latency" : "resources"
+  const read = (navigated = false): { id: string | null; tab: DetailTab; navigated: boolean } => {
+    const hash = location.hash.replace(/^#/, "")
+    const [path, query] = hash.split("?")
+    const match = path.match(/^\/server\/(.+)$/)
+    const id = match ? decodeURIComponent(match[1]) : null
+    const tab: DetailTab = id !== null && new URLSearchParams(query ?? "").get("tab") === "latency" ? "latency" : "resources"
     return { id, tab, navigated }
   }
   const [route, setRoute] = useState(() => read(false))
@@ -122,19 +117,24 @@ function useNodeRoute() {
   // Where the list was scrolled to when a node was opened, and which node it
   // was, so that coming back returns to the same card, focus and all.
   const listScroll = useRef(0)
-  const opened = useRef<number | null>(null)
+  const opened = useRef<string | null>(null)
   // Where to scroll and what to focus once the new page is on screen: applied
   // in the commit that shows it, so neither page is ever seen at the other's
   // scroll position.
-  const arrive = useRef<{ top: number; focus: number | null | "title"; charts?: boolean } | null>(null)
+  const arrive = useRef<{ top: number; focus: string | null | "title"; charts?: boolean } | null>(null)
   useEffect(() => {
     const sync = () => {
       const next = read(true)
+      if (next.id === current.current.id && next.tab === current.current.tab) return
       current.current = next
       swapPage(() => setRoute(next))
     }
     addEventListener("popstate", sync)
-    return () => removeEventListener("popstate", sync)
+    addEventListener("hashchange", sync)
+    return () => {
+      removeEventListener("popstate", sync)
+      removeEventListener("hashchange", sync)
+    }
   }, [])
   useLayoutEffect(() => {
     const next = arrive.current
@@ -172,14 +172,14 @@ function useNodeRoute() {
     }
   }, [route.id])
   // Stable, so the list and its cards can skip re-rendering.
-  const go = useCallback((next: number | null, tab: DetailTab = "resources") => {
+  const go = useCallback((next: string | null, tab: DetailTab = "resources") => {
     const from = current.current.id
-    const path = next === null ? "/" : tab === "latency" ? `/node/${next}?tab=latency` : `/node/${next}`
+    const hash = next === null ? "#/" : tab === "latency" ? `#/server/${encodeURIComponent(next)}?tab=latency` : `#/server/${encodeURIComponent(next)}`
     if (next !== null && from === null) {
       listScroll.current = scrollY
       opened.current = next
     }
-    if (location.pathname + location.search !== path) history.pushState({}, "", path)
+    if (location.hash !== hash) history.pushState({}, "", hash)
     const back = next === null && from !== null
     arrive.current = {
       top: back ? listScroll.current : 0,
@@ -193,8 +193,8 @@ function useNodeRoute() {
   const setTab = useCallback((tab: DetailTab) => {
     const id = current.current.id
     if (id === null || current.current.tab === tab) return
-    const path = tab === "latency" ? `/node/${id}?tab=latency` : `/node/${id}`
-    if (location.pathname + location.search !== path) history.replaceState({}, "", path)
+    const hash = tab === "latency" ? `#/server/${encodeURIComponent(id)}?tab=latency` : `#/server/${encodeURIComponent(id)}`
+    if (location.hash !== hash) history.replaceState({}, "", hash)
     const next = { id, tab, navigated: current.current.navigated }
     current.current = next
     setRoute(next)
@@ -255,7 +255,7 @@ const DARK_MEDIA = matchMedia("(prefers-color-scheme: dark)")
  * system's answer on load would pin it. The panel at `/admin/` shares this key
  * on one origin, so it holds to the same rule.
  *
- * `mode` is null until the hub's settings arrive. Until then the mode this
+ * `mode` is null until the panel's settings arrive. Until then the mode this
  * browser saw last time stands in for it, which is also what public/boot.js
  * paints the first frame with.
  */
@@ -313,9 +313,9 @@ function ThemeSwitch({ mode }: { mode: Config["color_mode"] | null }) {
 }
 
 export default function App() {
-  const [me, setMe] = useState<Me | null>(() => readMeSnapshot<Me>())
-  const [meError, setMeError] = useState("")
+  const { nodes, error, closed, needsTurnstile, site, reboot, isAdmin } = useNodes()
   const [config, setConfig] = useState<Config | null>(cachedConfig)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const settings = config ?? DEFAULTS
   // The latency block's settings, for the cards and the node page (CardPing.tsx).
   const ping = useMemo(
@@ -334,7 +334,6 @@ export default function App() {
   const iconHref = HAS_SITE_ICON ? INITIAL_ICON : showBamboo ? INITIAL_ICON : DEFAULT_ICON
   useEffect(() => syncFavicon(iconHref), [iconHref])
   const rates = useRates(settings.live_rates)
-  const { nodes, error, closed } = useNodes()
   const [open, detailTab, navigated, go, setDetailTab] = useNodeRoute()
   // What the list is narrowed to, held here so it survives a visit to a node's
   // page. The order is the visitor's preference and outlives the tab.
@@ -347,26 +346,26 @@ export default function App() {
   const [layout, setLayout] = useState<"cards" | "table">(() => (stored("winter-trio:view") === "table" ? "table" : "cards"))
   useEffect(() => store("winter-trio:view", layout), [layout])
 
-  const loadMe = useCallback(() => {
-    return api<Me>("/me")
-      .then((next) => {
-        recordMeSnapshot(next)
-        setMe(next)
-        setMeError("")
-      })
-      .catch((e: Error) => setMeError(e.message))
-  }, [])
-
   const headRef = useRef<HTMLDivElement>(null)
 
+  // 站点配置一到就用它更新主题配置（/api/config.theme_options）。
   useEffect(() => {
-    loadMe()
-    // Requested alongside /me, not after it. It never rejects.
-    void loadConfig().then(setConfig)
-    // Once the page is up: the node page, the panel, and the hero engines.
+    if (site) {
+      recordSiteSnapshot(site)
+      // oxlint-disable-next-line react/set-state-in-effect
+      setConfig(configFromSite(site))
+    }
+  }, [site])
+
+  // The status page is closed to anonymous callers: send the visitor to the panel to sign in.
+  useEffect(() => {
+    if (closed) location.href = "/admin#/admin"
+  }, [closed])
+
+  useEffect(() => {
+    // Once the page is up: the node page and the hero engines.
     const runIdle = () => {
       void loadDetail()
-      preloadAdmin()
       preloadBamboo()
       preloadInkMap()
       preloadPineStatus()
@@ -377,18 +376,9 @@ export default function App() {
     }
     const timer = setTimeout(runIdle, 600)
     return () => clearTimeout(timer)
-  }, [loadMe])
+  }, [])
 
-  // The status page was closed while this tab was open: re-query, and the
-  // effect below sends an anonymous visitor to the panel.
-  useEffect(() => {
-    if (closed) void loadMe()
-  }, [closed, loadMe])
-  useEffect(() => {
-    if (me && !me.public_page && !me.authed) location.href = "/admin/"
-  }, [me])
-
-  const sorted = useMemo(() => [...(nodes ?? [])].sort((a, b) => a.sort - b.sort || a.id - b.id), [nodes])
+  const sorted = useMemo(() => [...(nodes ?? [])].sort((a, b) => a.sort - b.sort || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)), [nodes])
   const selected = sorted.find((n) => n.id === open)
   const effectiveSort = filters.sort === "ping" && !settings.show_ping ? "default" : filters.sort
   const pingIds = useMemo(() => sorted.filter((n) => n.cpu_cores > 0 || n.mem_total > 0).map((n) => n.id), [sorted])
@@ -416,18 +406,32 @@ export default function App() {
     }
   }, [nodes, view.group, view.region, filters])
 
-  useEffect(() => syncTitle(selected?.name, me?.site_name), [selected?.name, me?.site_name])
+  useEffect(() => syncTitle(selected?.name, site?.site_title), [selected?.name, site?.site_title])
 
-  if (!me || !config) return (
+  // CFSM 只保留 7 天历史；匿名访客超过 24 小时的会 401，所以只给登录者开 7 天范围。
+  const historyDays = site && (site.authorization || isAdmin) ? 7 : 1
+
+  if (!site || !config) return (
     <div className="relative isolate min-h-svh">
       <div className="relative grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
-        {meError ? <EmptyState alert title="状态页加载失败" action={{ label: "重试", onClick: loadMe }}>{meError}</EmptyState> : <span data-ink-dim="">加载中…</span>}
+        {error ? <EmptyState alert title="状态页加载失败" action={{ label: "重试", onClick: reboot }}>{error}</EmptyState> : <span data-ink-dim="">加载中…</span>}
       </div>
     </div>
   )
 
+  // Turnstile 未通过：先验证再读数据。
+  if (needsTurnstile) {
+    return (
+      <div className="relative isolate min-h-svh">
+        <div className="relative grid min-h-svh place-items-center p-6">
+          <TurnstileGate siteKey={site.turnstile_site_key} onVerified={reboot} />
+        </div>
+      </div>
+    )
+  }
+
   // The status page is closed and nobody is signed in: redirect to the panel.
-  if (!me.public_page && !me.authed) return null
+  if (!site.is_public && !site.authorization) return null
 
   const primary = settings.primary_currency
   const Detail = detailReady ?? LazyDetail
@@ -472,20 +476,29 @@ export default function App() {
             onClick={() => go(null)}
           >
             <img src={iconHref} alt="" className="size-5 shrink-0 rounded-[4px]" />
-            <span className="font-serif-ink truncate text-[16px] tracking-wide">{me.site_name || "Monitor"}</span>
+            <span className="font-serif-ink truncate text-[16px] tracking-wide">{site.site_title || "Monitor"}</span>
           </button>
           <div data-ink-dim="" className="flex shrink-0 items-center gap-1">
             <a
-              href="/admin/nodes"
-              onClick={openAdmin}
-              onPointerEnter={preloadAdmin}
-              onFocus={preloadAdmin}
+              href="/admin#/admin"
               className="inline-flex h-10 items-center gap-1.5 rounded-full px-3 text-sm whitespace-nowrap sm:h-8 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
             >
               <DoorIcon className="size-4" />
-              {me.authed ? "后台" : "登录"}
+              {isAdmin ? "后台" : "登录"}
             </a>
             <span className="mx-1 h-4 w-px bg-border" aria-hidden />
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              data-tip="主题设置"
+              aria-label="主题设置"
+              className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground sm:h-8 sm:w-8"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="size-4" aria-hidden>
+                <circle cx="12" cy="12" r="3.2" />
+                <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55h.01a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1Z" />
+              </svg>
+            </button>
             {open === null && <HeroStyleToggle style={heroStyle} onToggle={toggleHeroStyle} />}
             <ThemeSwitch mode={config?.color_mode ?? null} />
           </div>
@@ -538,7 +551,7 @@ export default function App() {
               <Suspense fallback={<DetailSkeleton />}>
                 <Detail
                   node={selected}
-                  historyDays={me.history_days ?? 7}
+                  historyDays={historyDays}
                   price={settings.show_price}
                   rates={rates}
                   primary={primary}
@@ -596,8 +609,27 @@ export default function App() {
           >
             岁寒三友
           </a>
+          <span className="mx-2 opacity-50" aria-hidden>·</span>
+          <a
+            className="transition-colors hover:text-foreground"
+            href="https://github.com/huilang-me/CF-Server-Monitor/"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Powered by CF-Server-Monitor
+          </a>
         </p>
       </footer>
+
+      {settingsOpen && (
+        <ThemeSettings
+          config={settings}
+          isAdmin={isAdmin}
+          onLocal={(next) => setConfig(next)}
+          onSaved={(next) => setConfig(next)}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
     </div>
     </PingConfig>
   )

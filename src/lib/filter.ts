@@ -45,9 +45,9 @@ const RANK: Record<Exclude<SortKey, "default" | "name" | "ping">, (n: Node) => n
 const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" })
 
 /** The operator's order: `sort`, then the order the nodes were added in. */
-const byDefault = (a: Node, b: Node) => a.sort - b.sort || a.id - b.id
+const byDefault = (a: Node, b: Node) => a.sort - b.sort || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
 
-export function sortNodes(nodes: Node[], key: SortKey, ping?: ReadonlyMap<number, number | null>): Node[] {
+export function sortNodes(nodes: Node[], key: SortKey, ping?: ReadonlyMap<string, number | null>): Node[] {
   if (key === "default") return [...nodes].sort(byDefault)
   if (key === "name") return [...nodes].sort((a, b) => collator.compare(a.name, b.name) || byDefault(a, b))
   const rank =
@@ -136,7 +136,7 @@ export function hasStatus(n: Node, status: Status): boolean {
  * has since emptied -- renamed, the node moved -- falls back to all of them
  * rather than to an empty page; the caller writes the corrected filters back.
  */
-export function narrow(nodes: Node[], filters: Filters, ping?: ReadonlyMap<number, number | null>) {
+export function narrow(nodes: Node[], filters: Filters, ping?: ReadonlyMap<string, number | null>) {
   const groups = [...new Set(nodes.map((n) => n.group ?? "").filter(Boolean))]
   const ungrouped = nodes.filter((n) => !n.group).length
   const group =

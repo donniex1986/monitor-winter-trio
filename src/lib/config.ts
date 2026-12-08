@@ -1,5 +1,5 @@
 import manifest from "../../theme.json"
-import { api } from "@/lib/api"
+import { saveThemeOptions, type SiteConfig } from "@/lib/cfsm"
 
 /** The settings declared in theme.json, as this theme reads them. */
 export type Config = {
@@ -57,7 +57,7 @@ function fits(field: Field, value: unknown): boolean {
 const pick = (saved: Record<string, unknown>) =>
   Object.fromEntries(fields.map((f) => [f.key, fits(f, saved[f.key]) ? saved[f.key] : f.default])) as Config
 
-/** What the page shows until the hub's answer arrives, and whenever it does not. */
+/** What the page shows until the panel's answer arrives, and whenever it does not. */
 export const DEFAULTS = pick({})
 
 const CACHE_KEY = "winter-trio:config"
@@ -74,21 +74,46 @@ export function cachedConfig(): Config | null {
   }
 }
 
+function cacheConfig(cfg: Config) {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(CACHE_KEY, JSON.stringify(cfg))
+  } catch {
+    // Storage may be disabled for the site.
+  }
+}
+
+/** 只存本浏览器，不发往服务器：访客本地调节用。 */
+export function cacheLocalConfig(cfg: Config) {
+  cacheConfig(cfg)
+}
+
 /**
- * The operator's settings over the defaults declared in theme.json, which the
- * hub does not store. Any failure, a hub predating settings (404) included,
- * renders the defaults rather than an error.
+ * The operator's settings over the defaults declared in theme.json. CFSM keeps
+ * them in /api/config.theme_options; a missing or invalid one falls back to
+ * the defaults (or the browser cache) rather than an error.
  */
-export function loadConfig(): Promise<Config> {
-  return api<Record<string, unknown>>(`/themes/${manifest.short}/config`)
-    .then((saved) => {
-      const cfg = pick(saved && typeof saved === "object" ? saved : {})
-      try {
-        if (typeof localStorage !== "undefined") localStorage.setItem(CACHE_KEY, JSON.stringify(cfg))
-      } catch {
-        // Storage may be disabled for the site.
-      }
-      return cfg
-    })
-    .catch(() => cachedConfig() ?? DEFAULTS)
+export function configFromSite(site: SiteConfig | null): Config {
+  const saved = site?.theme_options && typeof site.theme_options === "object" ? site.theme_options : {}
+  const cfg = pick(saved)
+  cacheConfig(cfg)
+  return cfg
+}
+
+/**
+ * Save this theme's settings as the site-wide default (POST /api/theme_options,
+ * admin login required). The server merges them into the existing theme_options,
+ * so other themes' keys are kept. Throws when not signed in.
+ */
+export async function saveConfig(patch: Partial<Config>): Promise<Config> {
+  const cfg = pick({ ...cachedConfig(), ...patch } as Record<string, unknown>)
+  await saveThemeOptions(cfg as unknown as Record<string, unknown>)
+  cacheConfig(cfg)
+  return cfg
+}
+
+/** Settings fields in declaration order, for the in-theme settings panel. */
+export function configFields(): { key: string; type: string; label: string; help?: string; options?: { value: string; label?: string }[] }[] {
+  return (manifest.config as unknown as { key?: string; type: string; label?: string; help?: string; options?: { value: string; label?: string }[] }[])
+    .filter((f) => f.type !== "title" && f.key)
+    .map((f) => ({ key: f.key!, type: f.type, label: f.label ?? f.key!, help: f.help, options: f.options }))
 }

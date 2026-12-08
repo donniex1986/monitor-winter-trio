@@ -8,7 +8,7 @@ import { ResourceCharts, ResourceSkeleton } from "@/components/detail/ResourceCh
 import {
   CHART_MARGIN, isDense, PALETTE, pct, Placeholder, RING, Swatch, axisWidth, binaryAxis, useNarrow,
 } from "@/components/detail/chart"
-import { history, type Node } from "@/lib/api"
+import { history, type History, type Node } from "@/lib/api"
 import { PingConfig, PingSummaryLines, probeLines, useNodePing } from "@/components/CardPing"
 import { convert, remaining, type Rates } from "@/lib/cost"
 import {
@@ -16,51 +16,10 @@ import {
   RATE_FLOOR, sinceSeen, snugRateAxis, trafficBase, windows, withGaps,
 } from "@/lib/format"
 
-type Point = {
-  ts: number
-  cpu: number
-  mem_used: number
-  disk_used: number
-  net_rx: number
-  net_tx: number
-  // The highest the agent measured over one report interval within the bucket,
-  // never below the mean beside it. Absent from hubs predating them.
-  cpu_max?: number
-  net_rx_max?: number
-  net_tx_max?: number
-  // How many minutes of the bucket have data. Short of the bucket's length, the
-  // node was away for the rest. Absent from hubs before 1.3.2.
-  minutes?: number
-  // Averages over the bucket. Hubs up to 1.4.0 carry these in the live metrics
-  // only.
-  swap_used?: number
-  tcp?: number
-  udp?: number
-  procs?: number
-}
-// `latency` is the bucket's median round trip, null when every probe in it timed
-// out. `band` is the range its answers spanned, absent when they spanned nothing.
-// `loss` is the percentage that timed out, absent when none did.
-type PingPoint = {
-  task_id: number
-  ts: number
-  latency: number | null
-  band?: [number, number]
-  loss?: number
-}
-/** Probe names by id, sent alongside the samples they label. */
-type Probes = Record<string, string>
-/**
- * Proportion of the whole window each probe lost, by id, absent for probes that
- * lost nothing. Sent because it cannot be derived here: every bucket's `loss` is
- * already a percentage of that bucket, so the sample counts it was divided by are
- * unavailable. Averaging them would weight a bucket holding one sample equally
- * with one holding twelve, and the window's first and last buckets are partial
- * regardless of what the probe does.
- */
-type Loss = Record<string, number>
-/** `step` is the seconds one point covers. Absent from hubs before 1.3.2. */
-type History = { metrics: Point[]; ping: PingPoint[]; probes: Probes; loss?: Loss; step?: number }
+// History 的形状见 src/lib/api.ts（CFSM 的 /api/history/all 映射而来）。
+// 注意：CFSM 不给 cpu_max / net_rx_max / minutes / step，所以峰值带与在线率
+// 条在这里是空的；延迟的 band 同样没有，只有中位值。
+type Point = History["metrics"][number]
 
 const TABS = [
   { key: "resources", label: "资源" },
@@ -76,13 +35,13 @@ type TabKey = (typeof TABS)[number]["key"]
  * than asking the hub for the same window again. `at` is when it arrived, by the
  * visitor's clock, which only times the next refresh.
  */
-type Loaded = { node: number; hours: number; attempt: number; history: History; failed: string; at: number }
+type Loaded = { node: string; hours: number; attempt: number; history: History; failed: string; at: number }
 
 // Cross-visit LRU cache so returning to a recently viewed node or range paints
 // immediately without flashing skeletons while still refreshing in the background.
 const HISTORY_CACHE_MAX = 8
 const HISTORY_CACHE = new Map<string, Loaded>()
-const historyKey = (nodeId: number, tab: TabKey, hours: number) => `${nodeId}:${tab}:${hours}`
+const historyKey = (nodeId: string, tab: TabKey, hours: number) => `${nodeId}:${tab}:${hours}`
 
 function touchHistoryCache(key: string): Loaded | undefined {
   const hit = HISTORY_CACHE.get(key)
@@ -101,7 +60,7 @@ function writeHistoryCache(key: string, entry: Loaded) {
   }
 }
 
-function readInitialLoaded(nodeId: number): Partial<Record<TabKey, Loaded>> {
+function readInitialLoaded(nodeId: string): Partial<Record<TabKey, Loaded>> {
   const out: Partial<Record<TabKey, Loaded>> = {}
   const res = HISTORY_CACHE.get(historyKey(nodeId, "resources", 6))
   if (res) out.resources = res
@@ -356,25 +315,9 @@ export function NodeDetail({ node, historyDays, price, rates, primary, tab: cont
       startDrawing(() => setLoaded(next))
       if (!failed) later(Math.max(60, history.step ?? 60) * 1_000)
     }
-    // About one point per pixel of the plot. Asked for in device pixels, a
-    // retina laptop drew 1,440 points a panel, five panels at once, for detail
-    // finer than a line's own width; and the hub's band carries every peak a
-    // coarser bucket would otherwise average away.
-    //
-    // The tab determines which half is requested; the other accounted for a third
-    // to two thirds of every response and was never drawn.
-    //
-    // Half that for the resources over a day or more, which arrive as five
-    // panels, each redrawn whole with every answer: at a point a pixel, a day's
-    // five took 1.8-2.2 s of long frames in development. Two pixels a point
-    // still draws every swing a reader can see at that span, and the peaks a
-    // coarser bucket averages away are in its band.
-    const across = area.current?.clientWidth || innerWidth - 64
-    const panel = tab === "resources" && innerWidth >= 1024 ? (across - 40) / 2 : across
-    const per = tab === "resources" && hours >= 24 ? 2 : 1
-    const points = Math.min(1440, Math.max(60, Math.round(panel / per)))
-    const series = tab === "latency" ? "ping" : "metrics"
-    history<History>(`/nodes/${node.id}/metrics?hours=${hours}&points=${points}&series=${series}`, true)
+    // CFSM 的 /api/history/all 按小时数取行，不接受 points/series 参数；
+    // 桶大小由服务端定。详情页每 tab 每范围只问一次，不轮询卡片。
+    history(tab, node.id, hours, true)
       .then((next) => settle(next))
       .catch((e: Error) => {
         if (!active) return
@@ -797,7 +740,7 @@ export function NodeDetail({ node, historyDays, price, rates, primary, tab: cont
       </Facts>
       <div className="min-w-0 space-y-6 md:border-l md:border-border/75 md:pl-10">
       <Facts title="流量">
-        <Fact label="今日流量" value={`↓ ${bytes(node.day_rx, undefined, tBase)} · ↑ ${bytes(node.day_tx, undefined, tBase)}`} />
+        <Fact label="今日流量" value={node.day_rx === undefined || node.day_tx === undefined ? "—" : `↓ ${bytes(node.day_rx, undefined, tBase)} · ↑ ${bytes(node.day_tx, undefined, tBase)}`} />
         <Fact
           label="本期流量"
           value={[

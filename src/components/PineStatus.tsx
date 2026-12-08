@@ -110,7 +110,7 @@ export const PineStatus = memo(function PineStatus({
   onOpen,
 }: {
   nodes: Node[]
-  onOpen?: (id: number) => void
+  onOpen?: (id: string) => void
 }) {
   const { online, onlineIds, cpuAvg, totalCores, memPct, memUsed, memTotal, diskPct, diskUsed, diskTotal, tcpTotal, procsTotal, topBusy } = useMemo(() => {
     const up = nodes.filter((n) => n.online && n.metrics)

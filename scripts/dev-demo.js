@@ -1,10 +1,10 @@
 // Loaded by `npm run demo` only, after scripts/dev-hub.js and before the theme:
-// what the stand-in hub lacks for trying the theme out. Nothing here is in a
+// what the stand-in panel lacks for trying the theme out. Nothing here is in a
 // build.
 //
-// The stand-in has no settings to save. Put the JSON a hub would answer in
-// localStorage under `demo:config`, or in the address, and it is what the
-// theme's settings request gets back.
+// The stand-in keeps the operator's settings in localStorage under
+// `demo:config`, served back as /api/config.theme_options and written by
+// POST /api/theme_options. Put the JSON there from the address:
 //
 //   ?theme=dark               the visitor's choice of palette (or light)
 //   ?config={"notice":"…"}    the operator's settings
@@ -30,18 +30,6 @@
   if (q.has("config")) {
     localStorage.setItem("demo:config", q.get("config"))
     localStorage.removeItem("winter-trio:config")
-  }
-
-  const next = window.fetch
-  window.fetch = function (input, init) {
-    try {
-      const url = new URL(typeof input === "string" ? input : input.url, location.href)
-      const saved = localStorage.getItem("demo:config")
-      if (saved && /^\/api\/themes\/[^/]+\/config$/.test(url.pathname) && (init?.method ?? "GET") === "GET") {
-        return Promise.resolve(new Response(saved, { headers: { "content-type": "application/json" } }))
-      }
-    } catch {}
-    return next.call(this, input, init)
   }
 
   const find = (what) =>
