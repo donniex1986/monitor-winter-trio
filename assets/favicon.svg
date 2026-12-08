@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <defs>
+    <radialGradient id="paper" cx="35%" cy="28%" r="85%">
+      <stop offset="0%" stop-color="#fbf8f0"/>
+      <stop offset="100%" stop-color="#e8e0ce"/>
+    </radialGradient>
+    <linearGradient id="mist" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4e4b44" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#4e4b44" stop-opacity="0.06"/>
+    </linearGradient>
+    <clipPath id="frame">
+      <rect x="1.2" y="1.2" width="29.6" height="29.6" rx="6.6"/>
+    </clipPath>
+  </defs>
+  <!-- Handmade Xuan-paper medallion with hairline ink rim -->
+  <rect x="1.2" y="1.2" width="29.6" height="29.6" rx="6.6" fill="url(#paper)" stroke="#23211c" stroke-opacity="0.24" stroke-width="1"/>
+  <g clip-path="url(#frame)">
+    <!-- Distant misty ink mountains (远山淡墨) -->
+    <path d="M0 24.5 Q9 17.5 18 22.2 T32 19.5 L32 32 L0 32 Z" fill="url(#mist)"/>
+    <path d="M0 27.6 Q11 22.8 21.5 25.8 T32 23.8 L32 32 L0 32 Z" fill="#2b2924" fill-opacity="0.18"/>
+    <!-- Pale back ink leaves for wet-ink depth (淡墨衬叶) -->
+    <path d="M14.2 13.0 C18.2 9.4 23.0 8.0 26.8 8.3 C23.6 11.4 19.4 13.4 14.5 14.0 Z" fill="#5e5a51" fill-opacity="0.5"/>
+    <path d="M12.0 21.0 C8.4 19.6 5.6 20.1 3.8 21.9 C6.6 22.6 9.5 22.4 12.1 21.8 Z" fill="#46433c" fill-opacity="0.65"/>
+    <!-- Calligraphic pine-soot ink stalk rising organically (浓墨劲干) -->
+    <path d="M9.0 29.5 C10.0 22.8 11.7 16.5 14.8 9.0 C15.8 9.2 15.9 9.7 15.6 10.6 C13.6 16.8 12.3 22.8 11.7 29.5 Z" fill="#1e1d1a"/>
+    <!-- Crisp ink node accents -->
+    <path d="M10.1 19.6 L13.8 20.1" stroke="#1e1d1a" stroke-width="1.2" stroke-linecap="round"/>
+    <path d="M12.2 13.1 L15.5 13.6" stroke="#1e1d1a" stroke-width="1.05" stroke-linecap="round"/>
+    <!-- Foreground dark-ink sweeping leaves (浓墨竹叶) -->
+    <path d="M13.2 16.4 C18.0 13.2 23.6 12.2 27.6 13.8 C23.8 16.9 18.6 18.2 13.4 17.8 Z" fill="#1e1d1a"/>
+    <path d="M14.0 12.6 C10.4 10.1 6.8 9.4 4.2 10.4 C6.8 13.0 10.2 14.3 13.8 13.8 Z" fill="#1e1d1a"/>
+    <!-- One touch of cinnabar plum blossom (一点朱砂梅) -->
+    <g fill="#b5382a">
+      <circle cx="22.8" cy="7.1" r="1.45"/>
+      <circle cx="24.5" cy="8.3" r="1.45"/>
+      <circle cx="23.9" cy="10.2" r="1.45"/>
+      <circle cx="21.7" cy="10.2" r="1.45"/>
+      <circle cx="21.1" cy="8.3" r="1.45"/>
+    </g>
+    <circle cx="22.8" cy="8.8" r="0.85" fill="#fbf8f0"/>
+  </g>
+</svg>

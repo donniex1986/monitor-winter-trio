@@ -11,10 +11,11 @@
          script, so it still runs behind a Content-Security-Policy that forbids
          inline code; and not a module, which would run only after the page had
          been painted once in the wrong colours. -->
-    <script src="/assets/boot.js" vite-ignore></script>
+    <script src="/assets/boot.js" ></script>
+    <script type="module" crossorigin src="/assets/index-DbkvDrGB.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-sRN2LybB.css">
   </head>
   <body>
     <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
